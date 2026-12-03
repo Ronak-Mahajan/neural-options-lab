@@ -10,9 +10,9 @@ exercise the building blocks at a small budget:
       documented tolerance (measured 0.006-0.015 at the served point, i.e.
       under 1.5% of |psi|; the Richardson value agrees with the finer step
       to ~0.002) - the discretisation is not what drives the results;
-  (c) MapBatch reproduces MapCalibrator.loss bit-for-bit, and lambda = 0
-      reproduces MapCalibrator.fit's optimum within tolerance on a small
-      quote subset (same DE settings and seed, population evaluated batched);
+  (c) MapBatch reproduces MapCalibrator.loss within float32 precision, and
+      lambda = 0 reproduces MapCalibrator.fit's optimum within tolerance on
+      a small quote subset (same DE settings and seed, population evaluated batched);
   (d) the Pareto helper's monotonicity flags are correct on exact synthetic
       fronts, and a small real warm-started lambda chain is monotone
       (smile loss non-decreasing, skew chi2 non-increasing) within tolerance;
@@ -104,14 +104,12 @@ def test_central_difference_agrees_with_finer_step(capture):
 
 def test_batch_matches_map_calibrator_loss(capture):
     theta = jr.served_theta()
-    assert capture.batch.smile_loss(theta) == capture.cal.loss(theta)
-    assert abs(capture.batch.rmse_volpts(theta) - capture.cal.rmse_volpts(theta)) < 1e-9
-    # A batched population evaluates member by member to within float32
-    # precision. The pricing map runs in float32, and a batched matmul may pick
-    # a different kernel from a single-row one: identical on the Windows/MKL
-    # build this was written on, 5.8e-9 on a loss of 1.3 on the Linux CI
-    # runner. Both are the same answer, so the bound is relative to the loss
-    # at float32 resolution rather than an absolute 1e-9.
+    # The map evaluates in float32. Batches can select different matmul
+    # kernels and round differently even for the same parameter vector.
+    assert capture.batch.smile_loss(theta) == pytest.approx(
+        capture.cal.loss(theta), rel=1e-7, abs=1e-9)
+    assert capture.batch.rmse_volpts(theta) == pytest.approx(
+        capture.cal.rmse_volpts(theta), rel=1e-7, abs=1e-9)
     thetas = np.array([theta, [2.0, -0.7, 0.15, 0.02], [1.0, -0.3, 0.4, 0.01]])
     smile, psi = capture.batch.evaluate(thetas)
     for th, s_ in zip(thetas, smile):
