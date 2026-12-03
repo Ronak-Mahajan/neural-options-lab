@@ -191,9 +191,11 @@ def test_every_chart_has_a_name_and_a_summary() -> None:
 
 # Motion ---------------------------------------------------------------------
 
-def test_number_tween_honours_reduced_motion() -> None:
-    assert 'matchMedia("(prefers-reduced-motion: reduce)")' in APP_JS
-    assert "reduceMotion.matches" in _function("animateNumber")
+def test_current_quote_numbers_are_painted_without_tweening() -> None:
+    quote = _function("updatePrice")
+    for element in ("nn-price", "mc-price", "speedup"):
+        assert f'$("{element}").textContent =' in quote
+    assert "animateNumber" not in quote
 
 
 # Charts ---------------------------------------------------------------------

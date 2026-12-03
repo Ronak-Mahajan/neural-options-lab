@@ -563,6 +563,8 @@ There is also a drift monitor (`backend/quant/drift_monitor.py`): one command th
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/price` | Surrogate price and Greeks against a Monte Carlo price with confidence interval |
+| `POST /api/quote` | Surrogate price, five Greeks, serving regime and inference time |
+| `POST /api/monte-carlo` | Fresh simulation with matching payoff, sampling interval and simulation time |
 | `POST /api/implied-vol` | Volatility that reproduces a quoted premium: bisection on the served model over its trained volatility range |
 | `POST /api/convergence` | Monte Carlo estimate versus path count against the surrogate price |
 | `POST /api/surface` | Batched price surface over moneyness and maturity |

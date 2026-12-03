@@ -734,21 +734,16 @@ def error_distribution() -> dict:
     return report
 
 
-@app.post("/api/price")
-def price(req: PriceRequest) -> dict:
+@app.post("/api/quote")
+def quote(req: OptionParams) -> dict:
     eng = engine()
     regime = validate_domain(req)
 
-    nn_ms, nn_out = time_call(
-        eng.price_with_greeks, req.spot, req.strike, req.maturity,
-        req.sigma, req.rate, req.option_type)
+    with light_job():
+        nn_ms, nn_out = time_call(
+            eng.price_with_greeks, req.spot, req.strike, req.maturity,
+            req.sigma, req.rate, req.option_type)
 
-    with heavy_job():
-        t0 = time.perf_counter()
-        mc, mc_engine = mc_reference(req, req.mc_paths)
-        mc_ms = (time.perf_counter() - t0) * 1000.0
-
-    diff = nn_out["price"] - mc.price
     nn = {"price": nn_out["price"], "clamped": nn_out["clamped"],
           "greeks": nn_out["greeks"], "latency_ms": nn_ms}
     # The served price is floored at zero, and `clamped` says when the floor
@@ -756,19 +751,39 @@ def price(req: PriceRequest) -> dict:
     # for a price under it, measured on the value before the zero floor.
     nn.update(intrinsic_fields(regime, nn_out["raw_price"], req.spot, req.strike,
                                req.maturity, req.rate, req.option_type))
+    return {"regime": regime, "nn": nn}
+
+
+@app.post("/api/monte-carlo")
+def monte_carlo(req: PriceRequest) -> dict:
+    regime = validate_domain(req)
+    with heavy_job():
+        t0 = time.perf_counter()
+        mc, mc_engine = mc_reference(req, req.mc_paths)
+        mc_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "regime": regime,
-        "nn": nn,
         "mc": {"price": mc.price, "std_error": mc.std_error,
                "ci_low": mc.ci_low, "ci_high": mc.ci_high,
                "n_paths": mc.n_paths, "n_steps": mc.n_steps,
                "engine": mc_engine, "latency_ms": mc_ms},
+    }
+
+
+@app.post("/api/price")
+def price(req: PriceRequest) -> dict:
+    quoted = quote(req)
+    checked = monte_carlo(req)
+    nn, mc = quoted["nn"], checked["mc"]
+    diff = abs(nn["price"] - mc["price"])
+    return {
+        **quoted,
+        "mc": mc,
         "comparison": {
-            "abs_diff": abs(diff),
-            # bps of strike, the unit of every figure in the README and docs.
-            "diff_bps_of_strike": abs(diff) / req.strike * 1e4,
-            "within_mc_ci": mc.ci_low <= nn_out["price"] <= mc.ci_high,
-            "speedup": mc_ms / max(nn_ms, 1e-6),
+            "abs_diff": diff,
+            "diff_bps_of_strike": diff / req.strike * 1e4,
+            "within_mc_ci": mc["ci_low"] <= nn["price"] <= mc["ci_high"],
+            "speedup": mc["latency_ms"] / max(nn["latency_ms"], 1e-6),
         },
     }
 

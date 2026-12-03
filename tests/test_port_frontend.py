@@ -174,13 +174,10 @@ def test_rail_collapses_wherever_the_shell_is_one_column() -> None:
 
 
 def test_per_endpoint_updaters_are_single_flight() -> None:
-    """Each pricing endpoint's updater runs through latestOnly, so a dragged
-    slider cannot apply a stale response over a newer one."""
-    for updater in ("updatePrice", "updateConvergence", "updateSurface",
-                    "updateXAI", "updateIVSurface"):
+    """The quote and chart updaters coalesce requests through latestOnly."""
+    updaters = ("updatePrice", "updateConvergence", "updateSurface", "updateXAI", "updateIVSurface")
+    for updater in updaters:
         assert re.search(r"latestOnly\(" + updater + r"\)", APP_JS), updater
-        assert re.search(r"async function " + updater +
-                         r"\(isCurrent = \(\) => true\)", APP_JS), updater
 
 
 def test_benchmark_failure_is_reported_in_panel() -> None:

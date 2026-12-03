@@ -157,30 +157,6 @@ const fmtMs = (ms) => ms >= 1000 ? (ms / 1000).toFixed(2) + " s"
   : ms >= 1 ? ms.toFixed(1) + " ms"
   : (ms * 1000).toFixed(0) + " µs";
 
-// Tween a numeric readout. The value is set directly when the tab is hidden,
-// where requestAnimationFrame is throttled, and when the visitor asks for
-// reduced motion, so no intermediate figure is ever on screen for them.
-const tweens = new Map();
-const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-function animateNumber(el, target, format) {
-  const start = tweens.has(el) ? tweens.get(el) : target;
-  tweens.set(el, target);
-  if (document.hidden || reduceMotion.matches) { el.textContent = format(target); return; }
-  const t0 = performance.now(), dur = 380;
-  let finished = false;
-  const step = (now) => {
-    if (tweens.get(el) !== target) return;
-    const p = Math.min((now - t0) / dur, 1);
-    const ease = 1 - Math.pow(1 - p, 3);
-    el.textContent = format(start + (target - start) * ease);
-    if (p < 1) requestAnimationFrame(step); else finished = true;
-  };
-  requestAnimationFrame(step);
-  setTimeout(() => {
-    if (!finished && tweens.get(el) === target) el.textContent = format(target);
-  }, dur + 150);
-}
-
 function clearShimmer(plotId) {
   const shim = $(plotId).querySelector(".shimmer");
   if (shim) shim.remove();
@@ -370,7 +346,7 @@ function setReadout(id, text) {
 // Maturities at or below 12 trading days route to the 0DTE rough-vol
 // surrogate, which is trained on a narrower moneyness band.
 const ZERO_DTE_CUTOFF = 12 / 252;
-const is0dte = () => state.maturity <= ZERO_DTE_CUTOFF + 1e-9;
+const is0dte = () => state.maturity <= ZERO_DTE_CUTOFF;
 // The short-dated network's trained volatility band, transcribed from the
 // sampling bounds in backend/quant/dataset_0dte.py; the checkpoint block on
 // the wire carries the moneyness and maturity box only.
@@ -380,10 +356,9 @@ const ZERO_DTE_SIGMA = [0.05, 0.80];
 // flips the sign of the premium and of every Greek.
 const positionSize = () => state.qty * state.mult;
 
-// The export stays disabled until a price exists. A quote without one would
-// still carry a timestamp and the model's identity.
+// The full export requires the quote and its Monte Carlo check.
 function paintQuoteActions() {
-  const ok = lastNNPrice != null;
+  const ok = Boolean(settledQuote && settledQuote.inputs === quoteInputs);
   const copy = $("btn-copy-quote"), dl = $("btn-download-quote");
   if (copy) copy.disabled = !ok;
   if (dl) dl.disabled = !ok;
@@ -428,7 +403,6 @@ function renderPosition() {
 
 // The Greeks strip shows either one contract or the whole position.
 function renderGreeks() {
-  if (!lastGreeks) return;
   const n = greekBasis === "position" ? positionSize() : 1;
   const digits = greekBasis === "position" ? 2 : 4;
   const map = { delta: "g-delta", gamma: "g-gamma", vega: "g-vega",
@@ -438,6 +412,10 @@ function renderGreeks() {
     if (!el) continue;
     // A value that rounds to zero prints without a sign, so a tiny negative
     // theta reads "0.0000" and never "-0.0000".
+    if (!lastGreeks) {
+      el.textContent = "–";
+      continue;
+    }
     const raw = lastGreeks[k] * n;
     const v = Math.abs(raw) < 0.5 * Math.pow(10, -digits) ? 0 : raw;
     el.textContent = greekBasis === "position"
@@ -487,7 +465,10 @@ function maturityWords() {
   // Expiries on this page are trading days, 252 to the year, and theta is
   // quoted on the same clock; the word keeps the contract sentence and the
   // risk strip on one calendar.
-  if (days <= 45) return days === 1 ? "one trading-day" : days + " trading-day";
+  if (days <= 45) {
+    if (days === 1) return "one trading-day";
+    return +(T * 252).toFixed(1) + " trading-day";
+  }
   if (T < 0.95) return Math.round(T * 12) + "-month";
   if (Math.abs(T - 1) < 0.03) return "one-year";
   if (Math.abs(T - 2) < 0.03) return "two-year";
@@ -496,8 +477,8 @@ function maturityWords() {
 
 // The instrument alone, for prose that continues after it.
 function contractShort() {
-  const kind = is0dte() ? "European " + state.optionType
-                        : "Asian " + state.optionType;
+  const kind = (is0dte() ? "Short-dated European" : "Arithmetic Asian") +
+    " " + state.optionType;
   const head = maturityWords() + " " + moneynessWords() + " " + kind;
   return marketData ? head + " on " + marketData.ticker
                     : head + " on a $" + state.spot + " stock";
@@ -506,8 +487,8 @@ function contractShort() {
 // The contract in one sentence. It names the underlying as a loaded ticker or
 // as a hypothetical stock, and carries every priced input.
 function contractSentence() {
-  const kind = is0dte() ? "European " + state.optionType
-                        : "Asian " + state.optionType;
+  const kind = (is0dte() ? "Short-dated European" : "Arithmetic Asian") +
+    " " + state.optionType;
   const head = maturityWords() + " " + moneynessWords() + " " + kind;
   const vol = $("val-sigma").value, rate = $("val-rate").value;
   if (marketData) {
@@ -654,31 +635,79 @@ function bindSegmented(containerId, onPick) {
   });
 }
 
-// Price and Greeks. Every updater below takes isCurrent from latestOnly and
-// returns without painting once a newer request is waiting.
+// Updating the controls invalidates this identity synchronously, including
+// during the debounce window and if the same inputs are selected again later.
+let quoteInputs = null;
+let requestedQuote = null;
+let settledQuote = null;
 let lastNNPrice = null;
 let lastGreeks = null;
-let lastCheck = null;
 let greekBasis = "unit";
-async function updatePrice(isCurrent = () => true) {
-  document.querySelector(".results").classList.add("updating");
-  try {
-    const d = await api("/api/price", { ...optionBody(), mc_paths: state.mcPaths });
-    if (!isCurrent()) return;
 
-    lastNNPrice = d.nn.price;
-    // The solver's hint is the current price, so an empty field suggests a
-    // premium this contract can actually reach.
-    const target = $("in-target-price");
-    if (target) target.placeholder = d.nn.price.toFixed(2);
-    renderReportInputs();
-    animateNumber($("nn-price"), d.nn.price, fmtMoney);
-    animateNumber($("mc-price"), d.mc.price, fmtMoney);
-    lastGreeks = d.nn.greeks;
-    renderPosition();
+function invalidateQuote(force = false) {
+  const contract = Object.freeze(optionBody());
+  const body = Object.freeze({ ...contract, mc_paths: state.mcPaths });
+  const underlying = marketData?.ticker || "hypothetical";
+  const key = JSON.stringify([body, underlying]);
+  if (!force && quoteInputs?.key === key) return false;
+  quoteInputs = Object.freeze({ key, contract, body, underlying, instrument: contractShort() });
+  settledQuote = null;
+  lastNNPrice = null;
+  lastGreeks = null;
+  for (const id of ["nn-price", "mc-price", "speedup"]) $(id).textContent = "–";
+  const sub = $("nn-sub");
+  sub.textContent = "Updating model price and Greeks…";
+  sub.title = "";
+  sub.className = "card-sub";
+  $("mc-ci").textContent = "Updating Monte Carlo check…";
+  $("agreement").textContent = "–";
+  $("agreement").className = "card-sub";
+  $("hero-error").hidden = true;
+  $("retry-quote").hidden = true;
+  $("quote-note").textContent = "";
+  $("timing-line").textContent = "";
+  $("in-target-price").placeholder = "";
+  $("plot-convergence").hidden = true;
+  $("convergence-status").hidden = false;
+  announce("quote-status", "Updating model price, Greeks and Monte Carlo check.");
+  renderPosition();
+  renderReportInputs();
+  return true;
+}
+
+async function updatePrice() {
+  const inputs = quoteInputs;
+  if (!inputs || requestedQuote === inputs) return;
+  requestedQuote = inputs;
+  try {
+    const quote = await api("/api/quote", inputs.contract);
+    if (inputs !== quoteInputs) return;
+    const { nn, regime } = quote;
+    lastNNPrice = nn.price;
+    lastGreeks = nn.greeks;
+    $("nn-price").textContent = fmtMoney(nn.price);
+    $("in-target-price").placeholder = nn.price.toFixed(2);
     $("nn-sub").textContent = nnSubText();
-    lastCheck = { price: d.mc.price, n_paths: d.mc.n_paths,
-                  half: (d.mc.ci_high - d.mc.ci_low) / 2 };
+    if (nn.below_intrinsic) {
+      const sub = $("nn-sub");
+      sub.textContent += ". " + nn.below_intrinsic_bps_of_strike.toFixed(1) +
+        " bps of strike under the European no-arbitrage floor" +
+        (nn.clamped ? ", before flooring at zero" : "");
+      sub.className = "card-sub agreement-warn";
+    }
+    renderPosition();
+    renderReportInputs();
+    const timing = "On this server: network " + fmtMs(nn.latency_ms) +
+      " for the price and all five Greeks";
+    $("timing-line").textContent = timing + ".";
+    announce("quote-status", "Model price " + fmtMoney(nn.price) +
+      " per share, delta " + nn.greeks.delta.toFixed(4) + ". Monte Carlo check updating.");
+
+    const checked = await api("/api/monte-carlo", inputs.body);
+    if (inputs !== quoteInputs) return;
+    if (checked.regime !== regime) throw new Error("The model and simulation used different regimes.");
+    const d = { nn, mc: checked.mc };
+    $("mc-price").textContent = fmtMoney(d.mc.price);
     // The figure is set in the numeral face; the rest of the line is prose.
     $("mc-ci").innerHTML = "<span class='mono'>±$" +
       ((d.mc.ci_high - d.mc.ci_low) / 2).toFixed(4) + "</span> at 95%, from " +
@@ -689,15 +718,15 @@ async function updatePrice(isCurrent = () => true) {
     // between identical page loads, so the timings go in the timing line and
     // carry no headline ratio.
     const diff = Math.abs(d.nn.price - d.mc.price);
-    const bpsK = diff / state.strike * 1e4;
-    animateNumber($("speedup"), bpsK, (v) => v.toFixed(1) + " bps");
+    const bpsK = diff / inputs.body.strike * 1e4;
+    $("speedup").textContent = bpsK.toFixed(1) + " bps";
     // Four states. At 50,000 paths the simulation's error bar is tighter than
     // the network's measured error, so a gap outside the bar and inside that
     // error is reported as neutral. The band comes from the network that
     // priced this contract (crossCheckTolBps) and the sentence names it.
     // Where the premium is near zero the gap is reported as a share of the
     // price, because basis points of strike understate it there.
-    const inCI = d.comparison.within_mc_ci;
+    const inCI = d.mc.ci_low <= nn.price && nn.price <= d.mc.ci_high;
     const tol = crossCheckTolBps();
     const measured = is0dte()
       ? "the short-dated model's measured validation error"
@@ -729,59 +758,35 @@ async function updatePrice(isCurrent = () => true) {
     // cross-check verdict, read once the slider stops.
     announce("quote-status", "Model price " + fmtMoney(d.nn.price) +
       " per share, delta " + d.nn.greeks.delta.toFixed(4) + ". " + agr.textContent);
-    $("timing-line").textContent = "On this server: network " +
-      fmtMs(d.nn.latency_ms) + " for the price and all five Greeks, " +
-      "simulation " + fmtMs(d.mc.latency_ms) + " for " +
-      d.mc.n_paths.toLocaleString() + " paths" +
-      (d.mc.engine === "rough_bergomi" ? ", rough-volatility engine" : "") + ".";
-
-    // Short-dated regime: the response carries the European no-arbitrage
-    // floor (discounted intrinsic) alongside the price. Where the ensemble
-    // prices under that floor the card says by how much and points at the
-    // constrained surface, the arbitrage-free view of the same corner. The
-    // price is shown as the ensemble gives it, floored at zero; the shortfall
-    // is measured before that floor.
-    const sub = $("nn-sub");
-    if (d.nn.below_intrinsic) {
-      sub.textContent = d.nn.below_intrinsic_bps_of_strike.toFixed(1) +
-        " bps of strike under the no-arbitrage floor" +
-        (d.nn.clamped ? ", before the price is floored at zero" : "") +
-        "; see the arbitrage-free surface below";
-      sub.title = "Discounted intrinsic, max(S \u2212 Ke^(\u2212rT), 0) for a call " +
-        "and max(Ke^(\u2212rT) \u2212 S, 0) for a put, is the lowest price a " +
-        "European contract at this maturity can have without an arbitrage. " +
-        "The ensemble price is shown as priced, floored at zero; the " +
-        "short-dated volatility surface prices the same corner with butterfly " +
-        "and calendar conditions imposed.";
-      sub.className = "card-sub agreement-warn";
-    } else {
-      sub.title = "";
-      sub.className = "card-sub";
-    }
-
-    document.querySelector(".results").classList.remove("errored");
-    renderGreeks();
-  } catch (err) {
-    if (!isCurrent()) return;
-    // The last good numbers stay on screen, marked stale. A red message
-    // beside unmarked prices reads as if the prices belong to it.
-    document.querySelector(".results").classList.add("errored");
-    const slot = $("hero-error");
-    slot.textContent = err.message;
-    slot.hidden = false;
-    announce("quote-status", "No new price. " + err.message);
-    $("timing-line").textContent = "";
+    $("timing-line").textContent = timing + ", simulation " +
+      fmtMs(d.mc.latency_ms) + " for " + d.mc.n_paths.toLocaleString() + " paths.";
+    settledQuote = { inputs, nn, mc: d.mc, regime, produced: new Date() };
     paintQuoteActions();
-  } finally {
-    if (isCurrent()) document.querySelector(".results").classList.remove("updating");
+  } catch (err) {
+    if (inputs !== quoteInputs) return;
+    const subject = lastNNPrice == null ? "Model quote" : "Monte Carlo check";
+    if (lastNNPrice == null) $("nn-sub").textContent = "Model quote unavailable";
+    $("mc-ci").textContent = "Monte Carlo check unavailable";
+    const slot = $("hero-error");
+    slot.textContent = subject + " unavailable. " + err.message;
+    slot.hidden = false;
+    $("retry-quote").hidden = false;
+    announce("quote-status", slot.textContent);
   }
 }
 
 // Convergence plot.
-async function updateConvergence(isCurrent = () => true) {
+let requestedConvergence = null;
+async function updateConvergence() {
+  const inputs = quoteInputs;
+  if (requestedConvergence === inputs) return;
+  requestedConvergence = inputs;
+  const current = () => inputs === quoteInputs;
   try {
-    const d = await api("/api/convergence", optionBody());
-    if (!isCurrent()) return;
+    const d = await api("/api/convergence", inputs.contract);
+    if (!current()) return;
+    $("convergence-status").hidden = true;
+    $("plot-convergence").hidden = false;
     clearShimmer("plot-convergence");
     clearPanelMessage("plot-convergence");
 
@@ -846,7 +851,11 @@ async function updateConvergence(isCurrent = () => true) {
       " paths, at 95%. The model price is " + fmtMoney(d.nn.price) +
       " and the high-precision reference is " + fmtMoney(d.reference.price) + ".");
   } catch (err) {
-    if (isCurrent()) panelMessage("plot-convergence", err.message);
+    if (current()) {
+      $("convergence-status").hidden = true;
+      $("plot-convergence").hidden = false;
+      panelMessage("plot-convergence", err.message);
+    }
   }
 }
 
@@ -1236,12 +1245,12 @@ function crossCheckTolBps() {
 // this strike - the four decimals above are finer than that band.
 function nnSubText() {
   const base = is0dte()
-    ? "per share, standard European contract, short-dated rough-volatility model"
-    : "per share, average-price contract";
+    ? "Per share · Short-dated European"
+    : "Per share · Arithmetic Asian";
   const bps = activeModelRmseBps();
   if (bps == null) return base;
   const band = bps * state.strike / 1e4;
-  return base + ", typical model error ±$" +
+  return base + ". Model validation RMSE $" +
     (band >= 0.1 ? band.toFixed(2) : band.toFixed(3)) + " at this strike";
 }
 
@@ -1449,8 +1458,30 @@ function refreshSurfaces() {
 }
 
 const refreshFast = debounce(runPrice, 220);
-const refreshSlow = debounce(() => { runConvergence(); runXAI(); refreshSurfaces(); }, 650);
-const refreshAll = () => { refreshReadouts(); refreshFast(); refreshSlow(); syncURL(); };
+const refreshSlow = debounce(async () => {
+  const inputs = quoteInputs;
+  await runPrice();
+  if (inputs !== quoteInputs) return;
+  await runConvergence();
+  if (inputs !== quoteInputs) return;
+  runXAI();
+  refreshSurfaces();
+}, 650);
+const refreshAll = () => {
+  if (invalidateQuote()) {
+    refreshFast();
+    refreshSlow();
+  } else {
+    renderPosition();
+  }
+  refreshReadouts();
+  syncURL();
+};
+$("retry-quote").addEventListener("click", () => {
+  invalidateQuote(true);
+  refreshFast();
+  refreshSlow();
+});
 
 // A chart drawn while its group was collapsed is laid out against a box with
 // no width, so it is resized when the group opens.
@@ -1467,12 +1498,11 @@ bindSlider("strike", (v) => { state.strike = v; refreshAll(); });
 // Maturities strictly between the 0DTE cutoff (12/252) and the Asian net's
 // 0.05y training floor are covered by neither model, and the API rejects them
 // with a 422. The slider's 0.001 grid has two such positions (0.048 and
-// 0.049), so the value snaps to the nearer valid endpoint: 0.047, which is
-// priced as 12 trading days, or 0.05.
+// 0.049), so the value snaps to the nearer valid endpoint: 12/252 or 0.05.
 const ASIAN_FLOOR = 0.05;
 function snapMaturity(v) {
   if (v > ZERO_DTE_CUTOFF && v < ASIAN_FLOOR) {
-    v = (v - ZERO_DTE_CUTOFF) < (ASIAN_FLOOR - v) ? 0.047 : ASIAN_FLOOR;
+    v = (v - ZERO_DTE_CUTOFF) < (ASIAN_FLOOR - v) ? ZERO_DTE_CUTOFF : ASIAN_FLOOR;
     const el = $("in-maturity");
     el.value = v;
     el.style.setProperty("--fill",
@@ -1485,7 +1515,7 @@ bindSlider("sigma", (v) => { state.sigma = v / 100; refreshAll(); });
 bindSlider("rate", (v) => { state.rate = v / 100; refreshAll(); });
 
 bindSegmented("option-type", (v) => { state.optionType = v; refreshAll(); });
-bindSegmented("mc-paths", (v) => { state.mcPaths = parseInt(v); refreshFast(); });
+bindSegmented("mc-paths", (v) => { state.mcPaths = parseInt(v); refreshAll(); });
 bindSegmented("error-metric", (v) => { errorMetric = v; renderErrorDistribution(); });
 
 $("btn-benchmark").addEventListener("click", updateBenchmark);
@@ -1494,6 +1524,7 @@ $("btn-benchmark").addEventListener("click", updateBenchmark);
 async function solveImpliedVol() {
   const box = $("in-target-price"), note = $("iv-solve-note");
   const btn = $("btn-solve-iv");
+  const inputs = quoteInputs;
   const target = parseFloat(box.value.replace(/[$,\s]/g, ""));
   if (!isFinite(target) || target < 0) {
     box.classList.add("invalid");
@@ -1511,6 +1542,7 @@ async function solveImpliedVol() {
       spot: state.spot, strike: state.strike, maturity: state.maturity,
       rate: state.rate, option_type: state.optionType, price: target,
     });
+    if (inputs !== quoteInputs) return;
     if (!d.bracketed) {
       // No volatility in the trained range produces this premium. The note
       // gives the reachable price range and the volatility stays as it was.
@@ -1526,6 +1558,7 @@ async function solveImpliedVol() {
     const pct = d.sigma * 100;
     $("in-sigma").step = "any";
     $("in-sigma").value = pct;
+    const vega = lastGreeks?.vega;
     state.sigma = d.sigma;
     setSlider("sigma", pct);
     $("in-sigma").value = pct;
@@ -1534,7 +1567,6 @@ async function solveImpliedVol() {
     // and its last digits are inside the pricer's error. Vega converts that
     // error into volatility points, and the note quotes that width.
     const bps = activeModelRmseBps();
-    const vega = lastGreeks ? lastGreeks.vega : null;
     const volPts = (bps != null && vega && Math.abs(vega) > 1e-9)
       ? Math.abs(bps * state.strike / 1e4 / vega) : null;
     note.textContent = "$" + d.target_price.toFixed(4) + " is reproduced by " +
@@ -1549,7 +1581,7 @@ async function solveImpliedVol() {
           "about " + volPts.toFixed(2) + " of a volatility point."
         : "");
   } catch (err) {
-    note.textContent = err.message;
+    if (inputs === quoteInputs) note.textContent = err.message;
   } finally {
     btn.disabled = false;
     btn.textContent = "Solve";
@@ -1603,30 +1635,35 @@ bindSegmented("greek-basis", (v) => { greekBasis = v; renderGreeks(); });
 // dynamics through a different numerical method, so the rows label it a
 // cross-check. It is the same valuation model computed a second way.
 function quoteRows() {
-  const g = lastGreeks || {};
-  const n = positionSize();
+  const quote = settledQuote;
+  if (!quote || quote.inputs !== quoteInputs) return null;
+  const { inputs, nn, mc, regime } = quote;
+  const { spot, strike, maturity, sigma, rate, option_type } = inputs.contract;
+  const g = nn.greeks;
+  const { qty, mult } = state;
+  const n = qty * mult;
   // This row leads the clipboard quote and the downloaded CSV. The stamp is
   // the browser's local clock and names its zone. sv-SE formats the date in
   // ISO order.
-  const stamp = new Date().toLocaleString("sv-SE", { hour12: false });
+  const stamp = quote.produced.toLocaleString("sv-SE", { hour12: false });
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
   const rows = [
     ["Produced", stamp + " " + zone],
-    ["Instrument", contractShort()],
-    ["Underlying", marketData ? marketData.ticker : "hypothetical"],
-    ["Spot", state.spot],
-    ["Strike", state.strike],
-    ["Time to expiry (years)", +state.maturity.toFixed(6)],
-    ["Volatility", (state.sigma * 100).toFixed(4) + "%"],
-    ["Rate", (state.rate * 100).toFixed(4) + "%"],
-    ["Type", state.optionType],
-    ["Contracts", state.qty],
-    ["Shares per contract", state.mult],
+    ["Instrument", inputs.instrument],
+    ["Underlying", inputs.underlying],
+    ["Spot", spot],
+    ["Strike", strike],
+    ["Time to expiry (years)", maturity],
+    ["Volatility", (sigma * 100).toFixed(4) + "%"],
+    ["Rate", (rate * 100).toFixed(4) + "%"],
+    ["Type", option_type],
+    ["Contracts", qty],
+    ["Shares per contract", mult],
     // The pricer values an option on one unit of underlying, so the price and
     // the five Greeks below are per share. The whole-position rows scale them
     // by contracts times shares per contract.
-    ["Price per share", lastNNPrice == null ? "" : lastNNPrice.toFixed(6)],
-    ["Position value", lastNNPrice == null ? "" : (lastNNPrice * n).toFixed(2)],
+    ["Price per share", nn.price.toFixed(6)],
+    ["Position value", (nn.price * n).toFixed(2)],
     ["Delta per share", g.delta == null ? "" : g.delta.toFixed(6)],
     ["Gamma per share", g.gamma == null ? "" : g.gamma.toFixed(6)],
     ["Vega per share", g.vega == null ? "" : g.vega.toFixed(6)],
@@ -1638,25 +1675,17 @@ function quoteRows() {
     ["Theta, whole position, per trading day", g.theta == null ? "" : (g.theta * n).toFixed(2)],
     ["Rho, whole position", g.rho == null ? "" : (g.rho * n).toFixed(2)],
   ];
-  if (lastCheck) {
-    rows.push(["Cross-check price", lastCheck.price.toFixed(6)]);
-    rows.push(["Cross-check paths", lastCheck.n_paths]);
-    rows.push(["Cross-check 95% half-width", lastCheck.half.toFixed(6)]);
-  }
-  if (modelInfo) {
-    // The network that priced this quote, and that network's error. At or
-    // below 12 trading days the short-dated ensemble produced the price row,
-    // so its error is the one exported.
-    rows.push(["Pricing model", is0dte()
-      ? "short-dated rough-volatility ensemble"
-      : modelInfo.n_members + " networks x " + modelInfo.n_parameters +
-        " parameters, averaged-contract ensemble"]);
-    const bps = activeModelRmseBps();
-    if (bps != null) {
-      rows.push(["Pricing model typical error",
-        bps.toFixed(2) + " bps of strike"]);
-    }
-  }
+  rows.push(
+    ["Pricing model", regime === "rough_bergomi_european"
+      ? "Short-dated European (rough Bergomi)" : "Arithmetic Asian (GBM)"],
+    ["Network time (ms)", nn.latency_ms.toFixed(3)],
+    ["Cross-check price", mc.price.toFixed(6)],
+    ["Cross-check paths", mc.n_paths],
+    ["Cross-check 95% half-width", ((mc.ci_high - mc.ci_low) / 2).toFixed(6)],
+    ["Monte Carlo time (ms)", mc.latency_ms.toFixed(3)],
+  );
+  const bps = activeModelRmseBps();
+  if (bps != null) rows.push(["Model validation RMSE", bps.toFixed(2) + " bps of strike"]);
   return rows;
 }
 
@@ -1667,7 +1696,9 @@ function flashQuoteNote(text) {
 }
 
 $("btn-copy-quote").addEventListener("click", async () => {
-  const text = quoteRows().map(([k, v]) => k + ": " + v).join(NL_CHAR);
+  const rows = quoteRows();
+  if (!rows) return;
+  const text = rows.map(([k, v]) => k + ": " + v).join(NL_CHAR);
   try {
     await navigator.clipboard.writeText(text);
     flashQuoteNote("Quote copied");
@@ -1677,8 +1708,9 @@ $("btn-copy-quote").addEventListener("click", async () => {
 });
 
 $("btn-download-quote").addEventListener("click", () => {
-  const csv = "field,value" + NL_CHAR + quoteRows()
-    .map(([k, v]) => '"' + String(k).replace(/"/g, '""') + '","' +
+  const rows = quoteRows();
+  if (!rows) return;
+  const csv = "field,value" + NL_CHAR + rows.map(([k, v]) => '"' + String(k).replace(/"/g, '""') + '","' +
                      String(v).replace(/"/g, '""') + '"').join(NL_CHAR);
   const blob = new Blob([csv], { type: "text/csv" });
   const a = document.createElement("a");
@@ -1710,7 +1742,7 @@ function serializeState() {
   q.set("tab", currentTab);
   q.set("spot", String(state.spot));
   q.set("strike", String(state.strike));
-  q.set("T", String(+state.maturity.toFixed(4)));
+  q.set("T", String(state.maturity));
   q.set("sigma", String(+state.sigma.toFixed(4)));
   q.set("rate", String(+state.rate.toFixed(4)));
   q.set("type", state.optionType);
@@ -1834,6 +1866,11 @@ function renderReportInputs() {
 }
 
 function applyPreset(p) {
+  if (p.tab === "pricing") {
+    marketData = null;
+    $("in-ticker").value = "";
+    $("market-chip").classList.remove("show");
+  }
   applyState(p);
   refreshAll();
   showTab(p.tab || "pricing");
@@ -1991,9 +2028,12 @@ async function fetchTicker() {
   if (!t) return;
   const btn = $("btn-fetch-ticker");
   const chip = $("market-chip");
+  if (btn.disabled) return;
+  const inputs = quoteInputs;
   btn.textContent = "Loading…"; btn.disabled = true;
   try {
     const d = await api("/api/market/" + encodeURIComponent(t));
+    if (inputs !== quoteInputs || $("in-ticker").value.trim().toUpperCase() !== t) return;
     marketData = d;
     rescaleSpotSliders(d.spot);
     // A range input snaps its value to the step. At a 1% step a fetched 12.9%
@@ -2035,11 +2075,12 @@ async function fetchTicker() {
         : "");
     chip.classList.add("show");
   } catch (err) {
+    if (inputs !== quoteInputs || $("in-ticker").value.trim().toUpperCase() !== t) return;
     marketData = null;
     chip.innerHTML = "<span class='warn'>No market data for \"" + esc(t) +
       "\". Check the symbol, or leave it blank to keep the example contract.</span>";
     chip.classList.add("show");
-    refreshReadouts();
+    refreshAll();
   } finally {
     btn.textContent = "Load"; btn.disabled = false;
   }
@@ -2814,6 +2855,7 @@ if (urlParams.tab) {
   const key = TAB_IDS[t] ? t : TAB_ALIAS[t];
   if (key) showTab(key);
 }
+invalidateQuote();
 refreshReadouts();
 loadModelInfo();
 loadErrorDistribution();
@@ -2824,15 +2866,16 @@ loadErrorDistribution();
     $("in-ticker").value = String(urlParams.ticker).slice(0, 10);
     await fetchTicker().catch(() => {});
   }
-  // The headline price lands first: /api/price and /api/convergence would
-  // otherwise race for the server's single simulation slot, and losing that
-  // race leaves the hero card blank while the convergence run finishes.
+  // The headline Monte Carlo check gets the simulation slot before convergence.
   // The two 3D surfaces sit in a group that starts closed, and each draw is a
   // few hundred milliseconds of main-thread work, so refreshSurfaces draws
   // them only once the group is open. A short-dated link opens the group
   // before this runs, and then they draw here.
+  const inputs = quoteInputs;
   await runPrice();
+  if (inputs !== quoteInputs) return;
   await runConvergence();
+  if (inputs !== quoteInputs) return;
   await runXAI();
   await refreshSurfaces();
   if (currentTab === "hedging" && urlParams.run === "1") runHedge();
