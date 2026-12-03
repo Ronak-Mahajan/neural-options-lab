@@ -175,6 +175,11 @@ with sync_playwright() as pw:
     page.evaluate("document.getElementById('val-sigma').blur()")
     page.wait_for_timeout(400)
 
+    # The 1-day contract at the typed strike is outside the European box.
+    # Return to a valid Asian expiry and wait for the current export.
+    page.locator('#maturity-quickpick button[data-t="1"]').evaluate("button => button.click()")
+    page.wait_for_function("!document.getElementById('btn-download-quote').disabled", timeout=180_000)
+
     # The numbers have to describe a position, and be able to leave the page.
     page.fill("#in-qty", "-5")
     page.press("#in-qty", "Enter")

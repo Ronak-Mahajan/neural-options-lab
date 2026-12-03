@@ -19,9 +19,14 @@ python -m uvicorn backend.api.main:app --host 127.0.0.1 --port 8090
 
 # terminal 2: the checks
 python tests/e2e/verify_ux.py http://127.0.0.1:8090
+python tests/e2e/verify_quote.py http://127.0.0.1:8090
 ```
 
-An optional second argument names a directory for screenshots:
+`verify_quote.py` controls the quote and Monte Carlo responses to test rapid
+preset switches, late responses, recovery, and export consistency. Its browser
+context enforces the page's CSP.
+
+An optional second argument to `verify_ux.py` names a directory for screenshots:
 `python tests/e2e/verify_ux.py http://127.0.0.1:8090 ux-shots`.
 
 The first price takes a few seconds while the server loads its checkpoints, and the

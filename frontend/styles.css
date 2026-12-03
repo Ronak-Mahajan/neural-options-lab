@@ -462,7 +462,8 @@ input[type="range"]:focus-visible::-moz-range-thumb {
 #tab-pricing > .greek-head { order: 6; }
 #tab-pricing > .greek-strip { order: 6; }
 #tab-pricing > #greek-cash { order: 6; }
-#tab-pricing > .hero-error { order: 3; }
+#tab-pricing > .hero-error, #retry-quote { order: 3; }
+#retry-quote { align-self: start; }
 #tab-pricing > .group { order: 10; }
 .lede h1 {
   font-family: var(--font-display); font-size: 25px; font-weight: 600;
@@ -617,10 +618,6 @@ input[type="range"]:focus-visible::-moz-range-thumb {
 .empty-state p { font-size: 12.5px; line-height: 1.6; color: var(--ink-mid);
   max-width: 46ch; }
 .empty-state strong { color: var(--ink-hi); font-weight: 600; }
-
-/* a failed re-price: keep the last good numbers visible but clearly stale */
-.errored .price, .errored .greek-val, .errored .speedup { opacity: 0.3; }
-.errored #mc-ci { visibility: hidden; }
 
 /* Hero Row: NN price dominates, dial pivots, MC answers */
 .hero { display: grid; grid-template-columns: 1.05fr 1fr 1.3fr; gap: 18px; }
@@ -956,11 +953,6 @@ input[type="range"]:focus-visible::-moz-range-thumb {
   }
   input[type="range"] { background: CanvasText; }
   :focus-visible { outline-color: Highlight; }
-}
-
-/* stale-while-updating: readouts dim while a newer request is in flight */
-.updating .price, .updating .greek-val, .updating .speedup {
-  opacity: 0.45; transition: opacity 0.2s ease;
 }
 
 @media (prefers-reduced-motion: reduce) {

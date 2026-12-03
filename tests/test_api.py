@@ -64,6 +64,32 @@ def body(**kw) -> dict:
     return out
 
 
+@pytest.mark.parametrize(("maturity", "regime", "engine"), [
+    (12 / 252, "rough_bergomi_european", "rough_bergomi"),
+    (0.05, "asian_gbm", "asian_gbm_cv"),
+])
+def test_split_quote_and_mc_match_the_combined_contract(client, maturity, regime, engine):
+    params = body(maturity=maturity)
+    quote = client.post("/api/quote", json=params)
+    check = client.post("/api/monte-carlo", json=params)
+    combined = client.post("/api/price", json=params)
+    for response in (quote, check, combined):
+        assert response.status_code == 200, response.text
+        assert response.json()["regime"] == regime
+    nn = quote.json()["nn"]
+    assert nn["price"] == pytest.approx(combined.json()["nn"]["price"])
+    assert nn["greeks"] == pytest.approx(combined.json()["nn"]["greeks"])
+    mc = check.json()["mc"]
+    assert mc["engine"] == engine
+    assert mc["n_paths"] == MC_PATHS
+    assert mc["ci_low"] <= mc["price"] <= mc["ci_high"]
+
+
+@pytest.mark.parametrize("endpoint", ["/api/quote", "/api/monte-carlo"])
+def test_split_quote_rejects_gap_above_twelve_trading_days(client, endpoint):
+    assert client.post(endpoint, json=body(maturity=0.048)).status_code == 422
+
+
 def test_model_info_publishes_the_0dte_checkpoint_provenance(client):
     z = client.get("/api/model-info").json()["zero_dte"]
     assert z["available"] is True
@@ -643,6 +669,7 @@ def test_stream_config_errors_fixed_messages(client, config):
 # gate instead of answering from memory.
 HEAVY_ROUTES = [
     ("/api/price", body()),
+    ("/api/monte-carlo", body()),
     ("/api/convergence", {"path_counts": [1_000, 2_000]}),
     ("/api/benchmark", {}),
     ("/api/hedge", {"dynamics": "gbm", "sigma": 0.3, "cost": 0.02}),
@@ -668,6 +695,16 @@ def test_every_heavy_route_takes_the_simulation_gate(client, monkeypatch,
     assert resp.status_code == 503
     assert resp.headers.get("Retry-After") == "10"
     assert resp.json()["detail"] == "Simulation queue is saturated; retry shortly"
+
+
+def test_neural_quote_is_available_while_simulation_slot_is_held(client):
+    assert api._HEAVY_JOB_GATE.acquire(timeout=5.0)
+    try:
+        response = client.post("/api/quote", json=body())
+    finally:
+        api._HEAVY_JOB_GATE.release()
+    assert response.status_code == 200, response.text
+    assert response.json()["nn"]["price"] > 0
 
 
 # ---------------------------------------------------------------------------
