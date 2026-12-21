@@ -64,3 +64,4 @@
 20261217T175523Z  ok
 20261218T145934Z  ok
 20261218T203100Z  ok
+20261221T194915Z  failed: backend.quant.market_data.MarketDataError: failed to fetch SPY spot: Too Many Requests. Rate limited. Try after a while.
